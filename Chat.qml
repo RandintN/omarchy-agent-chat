@@ -479,19 +479,6 @@ Item {
     onFileChanged: reload()
   }
 
-  // Catch Esc even when focus drifted off the input (e.g. after selecting
-  // text in a reply).
-  Shortcut {
-    sequence: "Escape"
-    enabled: root.opened
-    onActivated: root.dismiss()
-  }
-  Shortcut {
-    sequence: "Ctrl+Enter"
-    enabled: root.opened && root.streaming
-    onActivated: root.abortTurn()
-  }
-
   // ------------------------------------------------------------- surface
 
   PanelWindow {
@@ -503,6 +490,14 @@ Item {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     exclusionMode: ExclusionMode.Ignore
+
+    // Esc and Ctrl+Enter must be handled inside this window: the plugin root
+    // Item is hosted outside any window surface, so key handlers attached
+    // there never fire. Key events only reach items inside the mapped
+    // layer-shell surface, and they propagate up from the focused item's
+    // ancestors. The card is the common ancestor of every focusable control
+    // (the composer input and the selectable replies), so it catches Esc and
+    // Ctrl+Enter without stealing focus from the composer.
 
     Rectangle {
       anchors.fill: parent
@@ -523,6 +518,21 @@ Item {
       color: root.background
       borderSpec: root.borderSpec
       padding: root.contentMargin
+
+      Keys.priority: Keys.BeforeItem
+      Keys.onPressed: function(event) {
+        if (event.key === Qt.Key_Escape && root.opened) {
+          root.dismiss()
+          event.accepted = true
+          return
+        }
+        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+            && (event.modifiers & Qt.ControlModifier)
+            && root.streaming) {
+          root.abortTurn()
+          event.accepted = true
+        }
+      }
 
       // Swallow clicks on the card so the dismissing scrim MouseArea under it
       // never fires. Clicking the card also returns focus to the composer.
