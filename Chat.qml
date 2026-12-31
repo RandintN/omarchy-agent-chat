@@ -4,8 +4,10 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "ChatAdapters.js" as Adapters
+import "Stream.js" as Stream
 
 // A fullscreen, keyboard-exclusive chat surface for the machine's default
 // coding agent. The agent is driven over a persistent JSON protocol (one
@@ -22,7 +24,7 @@ Item {
 
   readonly property string home: Quickshell.env("HOME") || "/home"
   readonly property string ipcId: (manifest && manifest.id) || "robson.agent-chat"
-  readonly property string agentFile: home + "/.config/omarchy/defaults/agent"
+  readonly property string agentFile: (Quickshell.env("XDG_CONFIG_HOME") || home + "/.config") + "/omarchy/defaults/agent"
 
   // ------------------------------------------------------------- state
 
@@ -37,6 +39,8 @@ Item {
   property var adapter: null
   property bool unsupportedNotified: false
   property bool selfKilled: false
+  // The agent ended while the chat is open. The next message starts another.
+  property bool stopped: false
 
   // Index of the assistant bubble currently receiving deltas, or -1 when the
   // next delta should open a fresh bubble. Reset on every message_start so a
@@ -49,48 +53,46 @@ Item {
   // full markdown re-parse per character.
   property string pendingText: ""
 
-  // Memory exhaustion boundaries. Protocol records have no small upper bound:
-  // pi repeats a whole run's message list in `agent_end` and sends complete
-  // tool output in `message_start`/`message_end`, so one legitimate record is
-  // routinely 100 KiB and grows with the tools the agent used. Records are
-  // therefore parsed up to a generous ceiling and skipped past it — losing one
-  // event is survivable (`agent_settled` settles the run), killing the agent
-  // over it is not.
-  readonly property int maxRecordBytes: 33554432     // 32 MiB per stdout record
-  readonly property int maxFrameBytes: 65536         // 64 KiB per rendered stderr line
+  // Memory exhaustion boundaries. One protocol record can be large and still be
+  // fine: pi repeats a run's whole message list in `agent_end`, and omp lists
+  // its commands on start. Past the ceiling a record is skipped, and the
+  // conversation goes on (`agent_settled` is what settles a run).
+  readonly property int maxRecordBytes: 8388608      // 8 MiB per stdout record
+  readonly property int maxFrameBytes: 65536         // 64 KiB per stderr line
   readonly property int maxMessageBytes: 32768       // 32 KiB per message text
   readonly property int maxAssistantBytes: 131072    // 128 KiB per assistant reply turn
   readonly property int maxMessageCount: 100         // at most 100 messages retained in model
   readonly property int maxTotalModelBytes: 524288   // 512 KiB total text retained across model
 
   property int totalModelBytes: 0
-  property string stdoutBuf: ""
-  property string stderrBuf: ""
-  // Set while the tail of an oversized stdout record is being discarded, so
-  // the bytes after it are not glued onto the next record.
-  property bool stdoutDropping: false
-  property int oversizedRecords: 0
+  // Set for each process, so that nothing left of one reaches the next.
+  property var readStdout: null
+  property var readStderr: null
+
+  // Text to send once the agent has started.
+  property string waitingPrompt: ""
 
   // Optimistic until the one-line agent file has been read, so the composer
   // does not flicker to "unsupported" for the first frame of every open.
   readonly property bool rpcSupported: !root.agentResolved || (!!root.adapter && root.adapter.supported)
 
   readonly property string statusLabel: {
-    if (root.agentResolved && !root.rpcSupported) return "unavailable"
-    if (!root.agentReady) return "connecting…"
-    if (root.streaming) return root.statusText || "thinking…"
-    return root.modelName || "ready"
+    if (root.agentResolved && !root.rpcSupported) return strings.t("status.unavailable")
+    if (root.stopped) return strings.t("status.stopped")
+    if (!root.agentReady) return strings.t("status.connecting")
+    if (root.streaming) return root.statusText || strings.t("status.thinking")
+    return root.modelName || strings.t("status.ready")
   }
 
   // ------------------------------------------------------------- theme
 
-  property color background: Color.menu.background
-  property color foreground: Color.menu.text
-  property color border: Color.menu.border
-  property color scrim: Color.menu.scrim
-  property color accent: Color.menu.selectedBackground
-  property color accentText: Color.menu.selectedText
-  property color danger: Color.urgent
+  property color background: Commons.Color.menu.background
+  property color foreground: Commons.Color.menu.text
+  property color border: Commons.Color.menu.border
+  property color scrim: Commons.Color.menu.scrim
+  property color accent: Commons.Color.menu.selectedBackground
+  property color accentText: Commons.Color.menu.selectedText
+  property color danger: Commons.Color.urgent
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
   property var inputBorderSpec: Border.surfaceSpec("menu", "border", Util.alpha(foreground, 0.2), 1)
   readonly property int cornerRadius: Style.cornerRadius
@@ -101,9 +103,16 @@ Item {
   readonly property int cardWidth: Math.min(Style.space(780), panel.width - Style.gapsOut * 2)
   readonly property int cardHeight: Math.min(Style.space(640), panel.height - Style.gapsOut * 2)
 
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
   // ------------------------------------------------------- lifecycle API
 
   function open(payloadJson) {
+    // Summoned again while open: the conversation goes on.
+    if (root.opened) {
+      Qt.callLater(function() { inputField.forceActiveFocus() })
+      return "ok"
+    }
     var payload = ({})
     try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
     if (payload.fontFamily) root.fontFamily = payload.fontFamily
@@ -118,12 +127,10 @@ Item {
     root.stickToBottom = true
     root.unsupportedNotified = false
     root.selfKilled = false
+    root.stopped = false
+    root.waitingPrompt = ""
     root.pendingText = ""
     root.totalModelBytes = 0
-    root.stdoutBuf = ""
-    root.stderrBuf = ""
-    root.stdoutDropping = false
-    root.oversizedRecords = 0
     flushTimer.stop()
     killTimer.stop()
     messageModel.clear()
@@ -143,9 +150,6 @@ Item {
     root.streaming = false
     root.agentReady = false
     root.pendingText = ""
-    root.stdoutBuf = ""
-    root.stderrBuf = ""
-    root.stdoutDropping = false
     flushTimer.stop()
     killTimer.stop()
     root.currentIndex = -1
@@ -183,10 +187,7 @@ Item {
     if (!root.rpcSupported) {
       if (!root.unsupportedNotified) {
         root.unsupportedNotified = true
-        root.addMessage("error",
-          "The default agent is \"" + (root.defaultAgent || "unknown") + "\". " +
-          ((root.adapter && root.adapter.reason) || "It is not supported yet.") +
-          " You can still open it in a terminal with Super+A.")
+        root.addMessage("error", strings.t("unsupported." + root.adapter.reason).arg(root.defaultAgent))
       }
       return
     }
@@ -196,6 +197,13 @@ Item {
   function startAgent() {
     if (agentProc.running) return
     if (!root.adapter || !root.adapter.supported) return
+    root.readStdout = Stream.lineReader(root.maxRecordBytes, root.handleEvent, function() {
+      root.addMessage("system", strings.t("skippedRecord").arg(Commons.I18n.formatNumber(root.maxRecordBytes / 1048576)))
+    })
+    root.readStderr = Stream.lineReader(root.maxFrameBytes, function(line) {
+      if (line.trim()) root.addMessage("system", line.trim())
+    }, null)
+    root.stopped = false
     agentProc.command = root.adapter.command()
     agentProc.running = true
   }
@@ -208,9 +216,15 @@ Item {
   }
 
   function sendPrompt() {
-    if (!root.agentReady || !root.rpcSupported || !root.adapter) return
+    if (!root.rpcSupported || !root.adapter) return
     var text = root.inputText.trim()
     if (!text) return
+    if (root.stopped && !agentProc.running) {
+      root.waitingPrompt = text
+      root.startAgent()
+      return
+    }
+    if (!root.agentReady) return
 
     var command = root.adapter.prompt(text, root.streaming)
     if (!command) return
@@ -236,7 +250,7 @@ Item {
       root.send(cancel)
     } else {
       root.selfKilled = true
-      root.addMessage("system", "Agent has no abort command; terminating its process.")
+      root.addMessage("system", strings.t("noAbort"))
       agentProc.signal(15)
       killTimer.restart()
     }
@@ -271,7 +285,7 @@ Item {
       root.addMessage("tool", event.name || "tool", event.detail || "")
       break
     case "status":
-      root.statusText = event.text || ""
+      root.statusText = event.key ? strings.t(event.key).arg(event.args[0]).arg(event.args[1]) : event.text || ""
       break
     case "model":
       root.modelName = event.name || ""
@@ -286,11 +300,11 @@ Item {
     case "error":
       root.flushText()
       root.streaming = false
-      root.addMessage("error", event.text || "The agent rejected the command.")
+      root.addMessage("error", event.key ? strings.t(event.key) : event.text || strings.t("rejected"))
       break
     case "system":
       root.flushText()
-      root.addMessage("system", event.text || "")
+      root.addMessage("system", event.key ? strings.t(event.key).arg(event.arg || "") : event.text || "")
       break
     case "dialog":
       // A blocking dialog would hang the agent: answer it as cancelled.
@@ -303,7 +317,11 @@ Item {
   function onAssistantEnd(text) {
     if (root.currentIndex >= 0) {
       var current = messageModel.get(root.currentIndex)
-      if (text && (!current || !current.msgText)) messageModel.setProperty(root.currentIndex, "msgText", text)
+      if (text && current && !current.msgText) {
+        var whole = text.slice(0, root.maxAssistantBytes)
+        root.totalModelBytes += whole.length
+        messageModel.setProperty(root.currentIndex, "msgText", whole)
+      }
       messageModel.setProperty(root.currentIndex, "msgMarkdown", true)
     } else if (text) {
       root.addMessage("assistant", text, "", true)
@@ -335,7 +353,7 @@ Item {
   }
 
   function addMessage(kind, text, detail, markdown) {
-    var safeText = String(text || "").slice(0, root.maxMessageBytes)
+    var safeText = String(text || "").slice(0, kind === "assistant" ? root.maxAssistantBytes : root.maxMessageBytes)
     var safeDetail = String(detail || "").slice(0, root.maxMessageBytes)
     var msgLen = safeText.length + safeDetail.length
     root.pruneModel(msgLen)
@@ -371,7 +389,7 @@ Item {
     var toAdd = delta.slice(0, root.maxAssistantBytes - current.length)
     var updated = current + toAdd
     if (current.length + delta.length > root.maxAssistantBytes) {
-      updated += "\n\n[Response truncated: maximum message size reached]"
+      updated += "\n\n" + strings.t("truncated")
     }
     var addedBytes = updated.length - current.length
     root.pruneModel(addedBytes)
@@ -385,32 +403,6 @@ Item {
   function finalizeAssistant() {
     if (root.currentIndex >= 0 && root.currentIndex < messageModel.count)
       messageModel.setProperty(root.currentIndex, "msgMarkdown", true)
-  }
-
-  // One oversized record is reported once, not once per occurrence: a single
-  // run can contain several of them.
-  function noteOversizedRecord(bytes) {
-    root.oversizedRecords++
-    if (root.oversizedRecords === 1) {
-      root.addMessage("system", "Skipped an agent record larger than " +
-        Math.round(root.maxRecordBytes / 1048576) + " MiB (" +
-        Math.round(bytes / 1024) + " KiB seen); the conversation continues.")
-    }
-  }
-
-  function terminateAgent(reason) {
-    if (agentProc.running) {
-      agentProc.signal(15)
-      killTimer.restart()
-    }
-    root.streaming = false
-    root.agentReady = false
-    root.stdoutBuf = ""
-    root.stderrBuf = ""
-    root.stdoutDropping = false
-    root.pendingText = ""
-    flushTimer.stop()
-    root.addMessage("error", reason || "Agent process terminated due to resource limit violation.")
   }
 
   Timer {
@@ -436,68 +428,40 @@ Item {
 
     stdout: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) {
-        if (!chunk) return
-        // Still inside a record already past the ceiling: swallow its tail up
-        // to the next LF, otherwise the remainder is glued onto an unrelated
-        // record and every event after it fails to parse.
-        if (root.stdoutDropping) {
-          var resume = chunk.indexOf("\n")
-          if (resume === -1) return
-          root.stdoutDropping = false
-          chunk = chunk.slice(resume + 1)
-        }
-        root.stdoutBuf += chunk
-        var idx
-        while ((idx = root.stdoutBuf.indexOf("\n")) !== -1) {
-          var line = root.stdoutBuf.slice(0, idx)
-          root.stdoutBuf = root.stdoutBuf.slice(idx + 1)
-          if (line.length > root.maxRecordBytes) {
-            root.noteOversizedRecord(line.length)
-            continue
-          }
-          root.handleEvent(line)
-        }
-        if (root.stdoutBuf.length > root.maxRecordBytes) {
-          root.noteOversizedRecord(root.stdoutBuf.length)
-          root.stdoutBuf = ""
-          root.stdoutDropping = true
-        }
-      }
+      onRead: function(chunk) { if (root.readStdout) root.readStdout(chunk) }
     }
 
     stderr: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) {
-        if (!chunk) return
-        root.stderrBuf += chunk
-        var idx
-        while ((idx = root.stderrBuf.indexOf("\n")) !== -1) {
-          var line = root.stderrBuf.slice(0, idx).trim()
-          root.stderrBuf = root.stderrBuf.slice(idx + 1)
-          if (line) {
-            root.addMessage("system", line.slice(0, root.maxMessageBytes))
-          }
-        }
-        // Diagnostics are informational: bound the buffer and let a long line
-        // through truncated rather than killing the agent over a stack trace.
-        if (root.stderrBuf.length > root.maxFrameBytes) {
-          root.stderrBuf = root.stderrBuf.slice(-root.maxFrameBytes)
-        }
-      }
+      onRead: function(chunk) { if (root.readStderr) root.readStderr(chunk) }
     }
 
     onStarted: {
       root.agentReady = true
       var commands = root.adapter ? root.adapter.startCommands() : []
       for (var i = 0; i < commands.length; i++) root.send(commands[i])
+      if (root.waitingPrompt) {
+        root.waitingPrompt = ""
+        root.sendPrompt()
+      }
     }
 
     onExited: function(exitCode, exitStatus) {
       killTimer.stop()
+      root.flushText()
+      root.finalizeAssistant()
+      root.currentIndex = -1
       root.agentReady = false
       root.streaming = false
-      if (root.opened && !root.selfKilled) root.addMessage("error", "The agent exited (code " + exitCode + ").")
+      root.statusText = ""
+      root.stopped = root.opened
+      root.waitingPrompt = ""
+      if (root.opened && !root.selfKilled) {
+        // 127 is the shell's "command not found".
+        root.addMessage("error", exitCode === 127 ? strings.t("notInstalled").arg(root.defaultAgent)
+          : strings.t("exited").arg(exitCode))
+      }
+      if (root.opened) root.addMessage("system", strings.t("restartHint"))
       root.selfKilled = false
     }
   }
@@ -600,7 +564,7 @@ Item {
           }
 
           Text {
-            text: "Default agent"
+            text: strings.t("title")
             textFormat: Text.PlainText
             color: root.foreground
             font.family: root.fontFamily
@@ -715,13 +679,18 @@ Item {
                 wrapMode: TextEdit.Wrap
                 textFormat: messageRow.msgMarkdown ? TextEdit.MarkdownText : TextEdit.PlainText
                 text: messageRow.msgText.length > 0
-                  ? messageRow.msgText
+                  ? (messageRow.msgMarkdown ? Stream.inertMarkdown(messageRow.msgText) : messageRow.msgText)
                   : (messageRow.index === root.currentIndex && root.streaming ? "…" : "")
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
                 selectionColor: root.accent
                 selectedTextColor: root.accentText
+                Keys.onPressed: function(event) {
+                  if (!event.matches(StandardKey.Copy) || !selectedText) return
+                  Quickshell.clipboardText = Stream.plain(selectedText)
+                  event.accepted = true
+                }
               }
 
               // Tool / system / error line. Rendered as plain text: the agent
@@ -763,8 +732,8 @@ Item {
             Text {
               width: parent.width
               text: root.rpcSupported
-                ? "Ask anything. The conversation lives in the agent until you press Esc."
-                : "Set the default agent to pi to chat here."
+                ? strings.t("empty")
+                : strings.t("empty.unsupported")
               textFormat: Text.PlainText
               color: root.foreground
               opacity: 0.6
@@ -817,8 +786,8 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             visible: !inputField.text.length
             text: root.rpcSupported
-              ? (root.streaming ? "Steer with an instruction…" : "Ask something…")
-              : "Agent does not support RPC"
+              ? (root.streaming ? strings.t("input.steer") : strings.t("input.ask"))
+              : strings.t("input.unsupported")
             textFormat: Text.PlainText
             color: root.foreground
             opacity: 0.42
@@ -856,7 +825,7 @@ Item {
             }
 
             Text {
-              text: root.streaming ? "send as steer" : "send"
+              text: root.streaming ? strings.t("hint.steer") : strings.t("hint.send")
               textFormat: Text.PlainText
               color: root.foreground
               opacity: 0.6
@@ -889,7 +858,7 @@ Item {
             }
 
             Text {
-              text: "abort"
+              text: strings.t("hint.abort")
               textFormat: Text.PlainText
               color: root.foreground
               opacity: 0.6
@@ -921,7 +890,7 @@ Item {
             }
 
             Text {
-              text: "end"
+              text: strings.t("hint.end")
               textFormat: Text.PlainText
               color: root.foreground
               opacity: 0.6

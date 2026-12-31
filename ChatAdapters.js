@@ -18,6 +18,9 @@
 //   { kind: "settled" }                                run finished, composer unlocks
 //   { kind: "error",     text }                        command rejected
 //   { kind: "system",    text }                        informational line
+//
+// Text of the plugin's own is given as `key`, a name in i18n/, in place of `text`.
+//
 //   { kind: "dialog",    id, method }                  agent asks for UI; caller cancels
 //
 // To support a new agent, add a descriptor below. `supported: true` requires a
@@ -89,13 +92,13 @@ function piRpcTranslate(raw) {
   case "agent_settled":
     return [{ kind: "settled" }]
   case "auto_retry_start":
-    return [{ kind: "status", text: "retrying (" + event.attempt + "/" + event.maxAttempts + ")…" }]
+    return [{ kind: "status", key: "status.retrying", args: [event.attempt, event.maxAttempts] }]
   case "auto_retry_end":
     return event.success ? [{ kind: "status", text: "" }] : []
   case "extension_ui_request":
     return piRpcUi(event)
   case "extension_error":
-    return [{ kind: "system", text: "Extension: " + (event.error || "") }]
+    return [{ kind: "system", key: "extensionError", arg: String(event.error || "") }]
   default:
     // `ready`, `available_commands_update`, queue updates, and anything a
     // future pi adds are safe to ignore.
@@ -108,7 +111,7 @@ function piRpcResponse(event) {
     return [{ kind: "model", name: String(event.data.model.name || event.data.model.id || "") }]
   }
   if (event.success === false) {
-    return [{ kind: "error", text: event.error || "The agent rejected the command." }]
+    return [{ kind: "error", text: event.error }]
   }
   return []
 }
@@ -129,7 +132,7 @@ function piRpcUi(event) {
   if (DIALOG_METHODS.indexOf(event.method) !== -1) {
     return [
       { kind: "dialog", id: event.id, method: event.method },
-      { kind: "system", text: "Agent's \"" + event.method + "\" request answered as cancelled." }
+      { kind: "system", key: "dialogCancelled", arg: event.method }
     ]
   }
   return []
@@ -148,15 +151,19 @@ function extractText(message) {
   return out
 }
 
+function shorten(text) {
+  var line = String(text).replace(/\s+/g, " ").trim()
+  return line.length > 200 ? line.slice(0, 199) + "…" : line
+}
+
 function toolSummary(args) {
   if (!args) return ""
-  if (typeof args === "string") return args
+  if (typeof args === "string") return shorten(args)
   try {
-    if (args.command) return String(args.command)
-    if (args.file_path) return String(args.file_path)
-    if (args.path) return String(args.path)
-    var serialized = JSON.stringify(args)
-    return serialized.length > 120 ? serialized.slice(0, 117) + "…" : serialized
+    if (args.command) return shorten(args.command)
+    if (args.file_path) return shorten(args.file_path)
+    if (args.path) return shorten(args.path)
+    return shorten(JSON.stringify(args))
   } catch (e) {
     return ""
   }
@@ -267,7 +274,7 @@ function agyResult(result, state) {
     // Only surface failures the agent could not recover from. agy reports a
     // transient API error here (and auto-retries) even when the turn still
     // produced a reply, so a non-empty response is treated as the outcome.
-    events.push({ kind: "error", text: result.error || "The agent reported an error." })
+    events.push({ kind: "error", text: result.error, key: result.error ? "" : "agentError" })
   }
   events.push({ kind: "settled" })
   return events
@@ -278,11 +285,10 @@ function agyToolSummary(info) {
   if (!params || typeof params !== "object") return ""
   var preferred = ["CommandLine", "AbsolutePath", "TargetFile", "DirectoryPath", "Query", "query", "path", "file_path", "pattern"]
   for (var i = 0; i < preferred.length; i++) {
-    if (params[preferred[i]] !== undefined && params[preferred[i]] !== null) return String(params[preferred[i]])
+    if (params[preferred[i]] !== undefined && params[preferred[i]] !== null) return shorten(params[preferred[i]])
   }
   try {
-    var serialized = JSON.stringify(params)
-    return serialized.length > 120 ? serialized.slice(0, 117) + "…" : serialized
+    return shorten(JSON.stringify(params))
   } catch (e) {
     return ""
   }
@@ -290,24 +296,13 @@ function agyToolSummary(info) {
 
 // ------------------------------------------------------------- unsupported
 
-// Agents with a real persistent protocol but a wire format the modal does not
-// speak yet. Listed by name so the message can say what is missing rather than
-// pretending the agent is unknown. A future adapter flips one of these to a
-// `make...Adapter(...)` call.
-var PENDING = {
-  claude: "stream-json (bidirectional) — adapter TODO",
-  codex: "app-server JSON-RPC — adapter TODO",
-  copilot: "Agent Client Protocol (ACP) — adapter TODO",
-  gemini: "Agent Client Protocol (ACP) — adapter TODO",
-  opencode: "headless server / ACP — adapter TODO",
-  hermes: "ACP / serve — adapter TODO",
-  crush: "crush server socket — adapter TODO",
-  grok: "streaming-messages-json + session resume — adapter TODO"
-}
+// Agents with a persistent protocol that the modal does not speak yet; the
+// README says which.
+var PENDING = ["claude", "codex", "copilot", "gemini", "opencode", "hermes", "crush", "grok"]
 
 // Agents that stop at one-shot printing or a TUI, with no protocol to keep a
 // conversation alive.
-var ONE_SHOT = ["cursor-agent", "muse", "antigravity", "openclaw"]
+var ONE_SHOT = ["cursor-agent", "muse", "openclaw"]
 
 function normalizeAgent(agent) {
   var name = String(agent || "").trim().toLowerCase()
@@ -317,10 +312,7 @@ function normalizeAgent(agent) {
 }
 
 function unsupportedAdapter(name) {
-  var reason = "This modal speaks a persistent JSON protocol. "
-  if (PENDING[name]) reason += "The adapter for \"" + name + "\" is not written yet (" + PENDING[name] + ")."
-  else if (ONE_SHOT.indexOf(name) !== -1) reason += "\"" + name + "\" only offers one-shot printing or a TUI, so a back-and-forth conversation is not possible yet."
-  else reason += "\"" + name + "\" is not supported yet."
+  var reason = PENDING.indexOf(name) !== -1 ? "pending" : ONE_SHOT.indexOf(name) !== -1 ? "oneShot" : "unknown"
   return {
     id: name || "unknown",
     label: name || "unknown",

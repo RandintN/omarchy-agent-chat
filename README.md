@@ -79,7 +79,7 @@ provides the spawn command, the prompt/abort/dialog commands, and a
 | `opencode`, `hermes` | pending — headless server / ACP |
 | `crush` | pending — crush server socket |
 | `grok` | pending — `streaming-messages-json` + session resume |
-| `cursor-agent`, `muse`, `antigravity`, `openclaw` | not possible yet — one-shot printing or a TUI only |
+| `cursor-agent`, `muse`, `openclaw` | not possible yet — one-shot printing or a TUI only |
 
 The "pending" agents already expose a persistent protocol; they just need a
 translator. The last row has no protocol to keep a conversation alive, so a
@@ -106,8 +106,15 @@ is summoned, so its lifetime is exactly one conversation:
   line-delimited JSON protocol: one JSON command per line on stdin, one JSON
   event per line on stdout. There is no terminal emulation inside the modal —
   the events are rendered directly.
-- Assistant replies render as Markdown, so inline images are shown. Tool,
-  system, and error lines stay plain text.
+- Assistant replies render as Markdown, without images or HTML: Qt would fetch
+  an image from any address a reply names, of any size, inside the shared shell.
+  An image shows as a link, a tag as text. Tool, system, and error lines are
+  plain text.
+- One message from the agent may be up to 8 MiB. A larger one is skipped, and the
+  conversation goes on.
+- If the agent stops by itself, your next message starts a new conversation.
+- The interface is in English and Brazilian Portuguese, following the language of
+  the shell; the texts are in `i18n/`.
 - Every wire format lives in [`ChatAdapters.js`](ChatAdapters.js). `Chat.qml`
   only renders normalized events, so supporting another agent means adding an
   adapter, not touching the UI.
@@ -173,6 +180,22 @@ not comfortable leaving in those files.
 The plugin is enabled through the `plugins[]` list in
 `~/.config/omarchy/shell.json`, which `omarchy plugin add --enable` updates for
 you. The keybinding is the `bindings.lua` entry shown under [Install](#install).
+
+## Tests
+
+```bash
+node --test tests/    # protocol adapters and line reading
+tests/lint.sh         # qmllint
+tests/load.sh         # a whole conversation with a stand-in agent, off screen
+```
+
+## Remove
+
+```bash
+omarchy plugin remove robson.agent-chat
+```
+
+Then take the `ALT + SPACE` line out of `~/.config/hypr/bindings.lua`.
 
 ## Update
 
