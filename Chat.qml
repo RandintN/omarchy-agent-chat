@@ -97,6 +97,11 @@ Item {
   property var inputBorderSpec: Border.surfaceSpec("menu", "border", Util.alpha(foreground, 0.2), 1)
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
+  // The shell draws text natively, which is sharpest on whole pixels but doubles
+  // or drops columns off them. At a scale such as 1.25 most positions are off.
+  readonly property real pixelRatio: panel.devicePixelRatio || 1
+  readonly property int textRendering: pixelRatio % 1 === 0 ? Text.NativeRendering : Text.QtRendering
+  function onPixel(position) { return Math.round(position * pixelRatio) / pixelRatio }
   property int contentMargin: Style.spacing.panelPadding
   property int headerHeight: Math.max(Style.space(34), Style.font.title + Style.spacing.controlPaddingY * 2)
   property int inputHeight: Style.space(42)
@@ -512,7 +517,8 @@ Item {
       id: card
       width: root.cardWidth
       height: root.cardHeight
-      anchors.centerIn: parent
+      x: root.onPixel((parent.width - width) / 2)
+      y: root.onPixel((parent.height - height) / 2)
       radius: root.cornerRadius
       color: root.background
       borderSpec: root.borderSpec
@@ -559,6 +565,7 @@ Item {
             textFormat: Text.PlainText
             color: root.accentText
             font.family: root.fontFamily
+            renderType: root.textRendering
             font.pixelSize: Style.font.heading
             Layout.alignment: Qt.AlignVCenter
           }
@@ -568,6 +575,7 @@ Item {
             textFormat: Text.PlainText
             color: root.foreground
             font.family: root.fontFamily
+            renderType: root.textRendering
             font.pixelSize: Style.font.heading
             font.bold: true
             Layout.alignment: Qt.AlignVCenter
@@ -579,6 +587,7 @@ Item {
             color: root.foreground
             opacity: 0.55
             font.family: root.fontFamily
+            renderType: root.textRendering
             font.pixelSize: Style.font.caption
             Layout.alignment: Qt.AlignVCenter
           }
@@ -599,6 +608,7 @@ Item {
               textFormat: Text.PlainText
               color: root.streaming ? root.accentText : root.foreground
               font.family: root.fontFamily
+              renderType: root.textRendering
               font.pixelSize: Style.font.caption
               font.bold: true
             }
@@ -664,6 +674,7 @@ Item {
                   textFormat: Text.PlainText
                   color: root.accentText
                   font.family: root.fontFamily
+                  renderType: root.textRendering
                   font.pixelSize: Style.font.body
                   font.bold: true
                   wrapMode: Text.Wrap
@@ -683,6 +694,7 @@ Item {
                   : (messageRow.index === root.currentIndex && root.streaming ? "…" : "")
                 color: root.foreground
                 font.family: root.fontFamily
+                renderType: root.textRendering
                 font.pixelSize: Style.font.body
                 selectionColor: root.accent
                 selectedTextColor: root.accentText
@@ -705,6 +717,7 @@ Item {
                 color: messageRow.isError ? root.danger : root.foreground
                 opacity: messageRow.isTool ? 0.6 : 0.8
                 font.family: root.fontFamily
+                renderType: root.textRendering
                 font.pixelSize: Style.font.bodySmall
                 wrapMode: Text.Wrap
               }
@@ -725,6 +738,7 @@ Item {
               color: root.accentText
               opacity: 0.75
               font.family: root.fontFamily
+              renderType: root.textRendering
               font.pixelSize: Style.font.displayLarge
               horizontalAlignment: Text.AlignHCenter
             }
@@ -738,6 +752,7 @@ Item {
               color: root.foreground
               opacity: 0.6
               font.family: root.fontFamily
+              renderType: root.textRendering
               font.pixelSize: Style.font.body
               horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.Wrap
@@ -765,6 +780,7 @@ Item {
             maximumLength: 8192
             color: root.foreground
             font.family: root.fontFamily
+            renderType: root.textRendering
             font.pixelSize: Style.font.body
             selectionColor: root.accent
             selectedTextColor: root.accentText
@@ -793,6 +809,7 @@ Item {
             opacity: 0.42
             elide: Text.ElideRight
             font.family: root.fontFamily
+            renderType: root.textRendering
             font.pixelSize: Style.font.body
           }
         }
@@ -820,6 +837,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.foreground
                 font.family: root.fontFamily
+                renderType: root.textRendering
                 font.pixelSize: Style.font.caption
               }
             }
@@ -830,6 +848,7 @@ Item {
               color: root.foreground
               opacity: 0.6
               font.family: root.fontFamily
+              renderType: root.textRendering
               font.pixelSize: Style.font.caption
               Layout.alignment: Qt.AlignVCenter
             }
@@ -853,6 +872,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.foreground
                 font.family: root.fontFamily
+                renderType: root.textRendering
                 font.pixelSize: Style.font.caption
               }
             }
@@ -863,6 +883,7 @@ Item {
               color: root.foreground
               opacity: 0.6
               font.family: root.fontFamily
+              renderType: root.textRendering
               font.pixelSize: Style.font.caption
               Layout.alignment: Qt.AlignVCenter
             }
@@ -885,6 +906,7 @@ Item {
                 textFormat: Text.PlainText
                 color: root.foreground
                 font.family: root.fontFamily
+                renderType: root.textRendering
                 font.pixelSize: Style.font.caption
               }
             }
@@ -895,6 +917,7 @@ Item {
               color: root.foreground
               opacity: 0.6
               font.family: root.fontFamily
+              renderType: root.textRendering
               font.pixelSize: Style.font.caption
               Layout.alignment: Qt.AlignVCenter
             }
